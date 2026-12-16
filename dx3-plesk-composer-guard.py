@@ -4,6 +4,8 @@
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import errno
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -21,7 +23,8 @@ import zlib
 
 RELEASE = "2.11.4"
 RELEASE_SHA256 = "564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8de"
-LOCAL_PREFIX = Path("/usr/local")
+SYSTEM_PREFIX = Path("/usr")
+LOCAL_PREFIX = SYSTEM_PREFIX / "local"
 CLI = LOCAL_PREFIX / "bin/composer"
 PLESK_ROOTS = (Path("/opt/psa"), Path("/usr/local/psa"))
 PLESK_PHARS = tuple(map(Path, (
@@ -46,19 +49,57 @@ def log(message):
 
 
 def command(*args, **kwargs):
-    return subprocess.run(args, check=True, timeout=kwargs.pop("timeout", 60), **kwargs)
+    executable = shutil.which(args[0], path=SAFE_PATH)
+    if executable is None:
+        raise ValueError(f"Required executable not found: {args[0]}")
+    return subprocess.run((trusted(Path(executable)), *args[1:]), check=kwargs.pop("check", True),
+                          timeout=kwargs.pop("timeout", 60), **kwargs)
+
+
+@lru_cache(maxsize=1)
+def root_group_is_restricted():
+    import grp
+    import pwd
+
+    group = grp.getgrgid(0)
+    return (group.gr_name == "root" and set(group.gr_mem) <= {"root"}
+            and not any(account.pw_gid == 0 and account.pw_uid != 0 for account in pwd.getpwall()))
+
+
+def root_controlled_directory(path, info, fd=None):
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o002:
+        return False
+    if not info.st_mode & 0o020:
+        return True
+    if info.st_gid != 0 or not (path == SYSTEM_PREFIX or SYSTEM_PREFIX in path.parents):
+        return False
+    # Group-write under /usr is safe here only if the root group has no
+    # non-root members and an extended ACL cannot grant others write access.
+    try:
+        os.getxattr(fd if fd is not None else path, "system.posix_acl_access")
+    except OSError as exc:
+        if exc.errno not in (errno.ENODATA, errno.ENOTSUP):
+            raise
+        return root_group_is_restricted()
+    return False
+
+
+def directory_error(path, info):
+    return ValueError(f"Unsafe parent directory: {path} (uid={info.st_uid}, gid={info.st_gid}, mode={stat.S_IMODE(info.st_mode):04o})")
 
 
 def trusted(path, *, directory=False):
     path = path.resolve(strict=True)
     info = path.stat()
-    wanted = stat.S_ISDIR if directory else stat.S_ISREG
-    if not wanted(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+    if directory:
+        if not root_controlled_directory(path, info):
+            raise directory_error(path, info)
+    elif not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
         raise ValueError(f"Unexpected ownership, permissions or type: {path}")
     for parent in path.parents:
         info = parent.stat()
-        if info.st_uid != 0 or info.st_mode & 0o022:
-            raise ValueError(f"Unsafe parent directory: {parent}")
+        if not root_controlled_directory(parent, info):
+            raise directory_error(parent, info)
     return path
 
 
@@ -99,17 +140,13 @@ def composer_parent(path):
             directory = child
             prefix /= name
             info = os.fstat(directory)
-            if info.st_uid == 0 and not info.st_mode & 0o022:
-                continue
-            # Some Plesk hosts use root:root 0775 for /usr/local. Permit just
-            # this component of the known Composer paths, opened without symlinks.
-            if prefix == LOCAL_PREFIX and (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (0, 0, 0o775):
+            if root_controlled_directory(prefix, info, directory):
                 continue
             if (prefix in module_dirs and info.st_uid in (0, service_uid)
                     and not info.st_mode & 0o002
                     and (not info.st_mode & 0o020 or info.st_gid == service_gid)):
                 continue
-            raise ValueError(f"Unsafe parent directory: {prefix} (uid={info.st_uid}, gid={info.st_gid}, mode={stat.S_IMODE(info.st_mode):04o})")
+            raise directory_error(prefix, info)
         yield directory
     finally:
         os.close(directory)
@@ -279,7 +316,7 @@ def check_php(phar, work):
     home = work / "home"
     home.mkdir(mode=0o700)
     env = {"PATH": SAFE_PATH, "HOME": str(home), "COMPOSER_HOME": str(home), "COMPOSER_ALLOW_SUPERUSER": "1"}
-    system_php = Path("/usr/bin/php")
+    system_php = SYSTEM_PREFIX / "bin/php"
     candidates = [system_php] if system_php.exists() else sorted(Path("/opt/plesk/php").glob("*/bin/php"), reverse=True)
     for candidate in candidates:
         php = trusted(candidate)
@@ -380,7 +417,7 @@ def restore(directory, hostname):
         raise ValueError(f"Choose a backup directory under {STATE}")
     if Path("/run/systemd/system").is_dir():
         for name in (f"{UNIT}.timer", f"{UNIT}.service"):
-            status = subprocess.run(["systemctl", "is-active", "--quiet", name], timeout=15).returncode
+            status = command("systemctl", "is-active", "--quiet", name, check=False, timeout=15).returncode
             if status not in (3, 4):
                 raise ValueError(f"Stop {UNIT}.timer and {UNIT}.service and verify their state before restoring")
     manifest = json.loads(trusted(directory / "restore.json").read_text(encoding="utf-8"))
