@@ -16,6 +16,8 @@ sudo python3 -I /root/dx3-plesk-composer-guard.py --install-guard --host server.
 
 The Composer module can sit under directories owned by Plesk's `psaadm` service account. The script accepts that account only on the Composer module's known directory chain and opens each component without following symlinks. The PHAR itself must be a root-owned executable. Leave Plesk's directory ownership and modes as installed. [Plesk extension directory ownership](https://support.plesk.com/hc/en-us/articles/12389151051159-Unable-to-open-menus-of-different-extensions-on-Plesk-for-Linux-server-unable-to-open-database-file)
 
+Guard v1.0.1 also supports a `root:root` `/usr/local` directory with mode `0775` while inspecting or updating the known Composer paths. The installer still requires its own source file to be in a root-controlled directory.
+
 Each changed PHAR gets a private, verified backup under `/var/lib/dx3-composer-guard`. The guard checks every five minutes, uses a checksum-verified cached copy and leaves 2.11.4 or newer in place. Plesk can still write its bundled file during maintenance. The guard corrects it on the next successful check. Use the following to inspect recent checks and run one immediately after maintenance.
 
 ```bash
