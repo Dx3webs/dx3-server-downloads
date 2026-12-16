@@ -21,7 +21,8 @@ import zlib
 
 RELEASE = "2.11.4"
 RELEASE_SHA256 = "564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8de"
-CLI = Path("/usr/local/bin/composer")
+LOCAL_PREFIX = Path("/usr/local")
+CLI = LOCAL_PREFIX / "bin/composer"
 PLESK_ROOTS = (Path("/opt/psa"), Path("/usr/local/psa"))
 PLESK_PHARS = tuple(map(Path, (
     "/opt/psa/var/modules/composer/composer.phar",
@@ -99,6 +100,10 @@ def composer_parent(path):
             prefix /= name
             info = os.fstat(directory)
             if info.st_uid == 0 and not info.st_mode & 0o022:
+                continue
+            # Some Plesk hosts use root:root 0775 for /usr/local. Permit just
+            # this component of the known Composer paths, opened without symlinks.
+            if prefix == LOCAL_PREFIX and (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (0, 0, 0o775):
                 continue
             if (prefix in module_dirs and info.st_uid in (0, service_uid)
                     and not info.st_mode & 0o002
@@ -200,8 +205,13 @@ def targets():
                 raise ValueError(f"Unexpected Plesk Composer path: {candidate} -> {target}")
             detected[candidate] = target
 
-    trusted(CLI.parent, directory=True)
-    cli_target = CLI.resolve(strict=True)
+    with composer_parent(CLI) as directory:
+        cli_stat = os.stat(CLI.name, dir_fd=directory, follow_symlinks=False)
+        if stat.S_ISLNK(cli_stat.st_mode):
+            link = os.readlink(CLI.name, dir_fd=directory)
+            cli_target = (CLI.parent / link).resolve(strict=True)
+        else:
+            cli_target = CLI
     if cli_target in detected.values():
         effective = cli_target
     elif cli_target == CLI:
